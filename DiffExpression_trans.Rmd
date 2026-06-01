@@ -1,0 +1,1049 @@
+---
+title: "zeteki-rna-DiffExpression"
+author: "JUC"
+date: "`r Sys.Date()`"
+output: html_document
+editor_options: 
+  chunk_output_type: console
+---
+```{r message=FALSE, warning=FALSE, include=FALSE}
+library(readr)
+library(topGO) #BiocManager::install(version = "3.22") 
+library(tidyverse)
+library(DESeq2)
+```
+
+```{r load data, message=FALSE, warning=FALSE}
+## load data -------------------------------------------------------------------
+## -----------------------------------------------------------------------------
+md <- read.csv("meta.csv")
+rownames(md) <- md[, 7]
+
+# make a samples file for DESeq (not necessary if md matches already)
+samples <- read.delim("../prefixes.txt", header = F)
+samples$quantDir <- file.path("../salmonquants", samples$V1)
+files <- file.path(samples$quantDir, "quant.sf")
+names(files) <- samples$V1
+
+samples$itra <- factor(md$itra, levels = c("no", "yes"))
+samples$bd <- factor(md$bd, levels = c("neg", "pos"))
+samples <- samples %>% 
+  mutate(
+    itra_bd = case_when(
+      itra %in% "yes" & bd %in% "neg" ~ "BdNeg_Tx",
+      itra %in% "no" & bd %in% "neg" ~ "BdNeg_NoTx",
+      itra %in% "yes" & bd %in% "pos" ~ "BdPos_Tx",
+      itra %in% "no" & bd %in% "pos" ~ "BdPos_NoTx",)
+  ) %>% 
+  tibble::column_to_rownames("V1")
+samples$itra_bd <- factor(samples$itra_bd, levels = c("BdNeg_NoTx",
+                                     "BdNeg_Tx",
+                                     "BdPos_Tx",
+                                     "BdPos_NoTx"))
+rm(md) # don't need anymore
+
+# create tx2gene
+# gtf <- data.table::fread("../stringtie_merged.gtf")
+tx2gene <- splicejam::makeTx2geneFromGtf(
+  GTF = "../stringtie_merged.gtf",
+  geneAttrNames = c("gene_id", "gene_name", "gene_type"),
+  txAttrNames = c("transcript_id", "transcript_type"),
+  geneFeatureType = "gene",
+  txFeatureType = c("transcript", "mRNA"),
+  nrows = -1L,
+  verbose = FALSE
+)
+
+# import everything into txi
+txi <- tximport::tximport(files, type = "salmon", tx2gene = tx2gene)
+
+## Load annotations ------------------------------------------------------------
+## -----------------------------------------------------------------------------
+# From eggnog mapper (remove last 3 rows)_
+annoRaw <- read.delim("emapper.emapper.annotations",
+                   skip = 4,
+                   header = TRUE)
+
+anno <- annoRaw[-( (nrow(annoRaw) - 2) : nrow(annoRaw) ), ] 
+anno$gene_id <- str_extract(anno[[1]], "^MSTRG\\.\\d+")
+anno$transcript_id <- str_extract(anno[[1]], "^MSTRG\\.\\d+.\\d+")
+
+# From gffcompare (for lncRNAs)
+lncAnno <- read.csv("../lncRNA/lncComp.csv")
+# 467 antisense; #5380 intergenic
+
+# merge lnc annotations and predicted coding annotations
+annoALL <- full_join(anno, lncAnno, by="transcript_id")
+annoALL <- annoALL %>% 
+  mutate(codingPred = case_when(
+    is.na(class_code) ~ "protCoding",
+    TRUE ~ "nonCoding")
+  )
+
+annoGene <- anno %>%
+  group_by(gene_id) %>%
+  slice_max(order_by = score, with_ties = FALSE) 
+rownames(annoGene) <- annoGene$gene_id
+#write.csv(annoGene, "annoGene.csv", row.names = T)
+
+rm(anno)
+rm(annoRaw)
+```
+
+```{r GENE LEVEL, echo=TRUE, message=FALSE, warning=FALSE}
+# use contrasts (previously interaction, but wasn't interesting)
+#dds <- DESeqDataSetFromTximport(txi,
+ #                             colData = samples,
+  #                            design = ~itra_bd)
+# prefilter
+#smallestGroupsize <- 4
+#keep <- rowSums(counts(dds) >= 10) >= smallestGroupsize
+#dds <- dds[keep, ]
+
+# run DESeq
+#dds <- DESeq(dds)
+#saveRDS(dds, "dds.rds")
+dds <- readRDS("dds.rds")
+resultsNames(dds)
+
+## DEGs when Treated with Itra in Healthy Frogs
+resItra <- results(dds, name = "itra_bd_BdNeg_Tx_vs_BdNeg_NoTx")
+resItra <- resItra[order(resItra$padj),]
+summary(resItra)
+#out of 25341 with nonzero total read count
+#adjusted p-value < 0.1
+#LFC > 0 (up)       : 1, 0.0039%
+#LFC < 0 (down)     : 0, 0%
+#outliers [1]       : 213, 0.84%
+#low counts [2]     : 0, 0%
+#(mean count < 1)
+
+## DEGS when bd effect alone
+resBd <- results(dds, name = "itra_bd_BdPos_NoTx_vs_BdNeg_NoTx")
+resBd <- resBd[order(resBd$padj),]
+summary(resBd)
+#out of 25341 with nonzero total read count
+#adjusted p-value < 0.1
+#LFC > 0 (up)       : 1715, 6.8%
+#LFC < 0 (down)     : 1581, 6.2%
+#outliers [1]       : 213, 0.84%
+#low counts [2]     : 1954, 7.7%
+#(mean count < 4)
+
+## Do frogs that cleared Bd resemble normal frogs?
+resClear <- results(dds, name = "itra_bd_BdPos_Tx_vs_BdNeg_NoTx")
+resClear <- resClear[order(resClear$padj),]
+summary(resClear)
+#out of 25341 with nonzero total read count
+#adjusted p-value < 0.1
+#LFC > 0 (up)       : 467, 1.8%
+#LFC < 0 (down)     : 799, 3.2%
+#outliers [1]       : 213, 0.84%
+#low counts [2]     : 1469, 5.8%
+#(mean count < 3)
+
+## Do frogs that cleared infection resemble moribund frogs?
+resBdTx <- results(dds, contrast = c("itra_bd", "BdPos_Tx", "BdPos_NoTx"))
+resBdTx <- resBdTx[order(resBdTx$padj),]
+summary(resBdTx)
+#out of 25341 with nonzero total read count
+#adjusted p-value < 0.1
+#LFC > 0 (up)       : 234, 0.92%
+#LFC < 0 (down)     : 505, 2%
+#outliers [1]       : 213, 0.84%
+#low counts [2]     : 6299, 25%
+#(mean count < 12)
+
+## Data transformation for visualization ---------------------------------------
+## -----------------------------------------------------------------------------
+## transformations of the data are needed only for visualizations
+# log fold change shrinkage for visualization and ranking
+#resClearLFC <- lfcShrink(dds, coef = "itra_bd_BdPos_Tx_vs_BdNeg_NoTx",
+ #                        type = "apeglm")
+#saveRDS(resClearLFC, "resClearLFC.rds" )
+resClearLFC <- readRDS("resClearLFC.rds")
+
+#resBdLFC <- lfcShrink(dds, coef = "itra_bd_BdPos_NoTx_vs_BdNeg_NoTx",
+ #                     type = "apeglm")
+#saveRDS(resBdLFC, "resBdLFC.rds" )
+resBdLFC <- readRDS("resBdLFC.rds")
+
+#resBdTxLFC <- lfcShrink(dds, contrast = c("itra_bd", "BdPos_Tx", "BdPos_NoTx"),
+ #                     type = "ashr")
+#saveRDS(resBdTxLFC, "resBdTxLFC.rds")
+resBdTxLFC <- readRDS("resBdTxLFC.rds")
+
+#resTxLFC <- lfcShrink(dds, coef = "itra_bd_BdNeg_Tx_vs_BdNeg_NoTx",
+ #                     type = "apeglm")
+#saveRDS(resTxLFC, "resTxLFC.rds")
+resTxLFC <- readRDS("resTxLFC.rds")
+
+# variance stabilized transform for PCA/heatmaps
+#vsd <- vst(dds, blind = FALSE)
+#saveRDS(vsd, "vsd.rds")
+vsd <- readRDS("vsd.rds")
+
+#dfToLookAt <- as.data.frame(resClearLFC) %>% rownames_to_column("gene_id")
+#fClear.vs.Norm <- dfToLookAt %>% 
+#  left_join(annoGene, by = "gene_id") %>% 
+#  filter(padj < 0.05) %>% 
+# filter(log2FoldChange > 1 | log2FoldChange < -1)
+#write.csv(dfClear.vs.Norm, "supplemental_DEGs_clearVSnorm.csv", row.names = F)
+```
+
+```{r PCA}
+## =============================================================================
+## 0. PCA
+## =============================================================================
+# normal (using ntop=500 top features by variance)
+plotPCA <- plotPCA(vsd, intgroup = c("itra_bd"))
+label_map <- c(
+  "BdNeg_NoTx" = "Bd- NoTx\n(Normal)",
+  "BdNeg_Tx" = "Bd- Tx\n(Normal Tx)",
+  "BdPos_Tx" = "Bd+ Tx\n(Cleared)",
+  "BdPos_NoTx" = "Bd+ NoTx\n(Moribund)"
+)
+(pca <- plotPCA + aes(shape = group) +
+    geom_point(size = 1, alpha = 0.7) +
+    scale_color_manual(values = c("#99c6cc", "#0d7d87", "#00b0be", "#ff5a5e"),
+                       labels = label_map) +
+    scale_shape_manual(values = c(15, 16, 17, 8), 
+                       labels = label_map) +
+    labs(color = "", shape = "") +
+    theme_classic() +
+    theme(text = element_text(size = 9),
+          legend.position = "bottom")
+)
+#ggsave("figures/pca.tiff", plot = pca,
+ #      bg = "white", width = 4.5, height = 3.5, units = "in", dpi = 300)
+```
+
+```{r Heatmap immune, echo=TRUE, message=FALSE, warning=FALSE}
+## =============================================================================
+## 1. Heatmap
+## =============================================================================
+library(ComplexHeatmap)
+library(circlize)
+library(grid)
+
+df2 <- as.data.frame(colData(dds)[,c("bd","itra")])
+colnames(df2) <- c("Infection", "Treatment")
+## trans_1 is the biologically significant immune genes in the context of Bd,
+#as referenced by immport, involved some manual fitlering, INCLUDE IN SUPPLEMENTAL!!!
+trans_1 <- read.csv("immuneGenes_manual-Final.csv")
+deTransVector <- trans_1$transcript_id
+
+# row split annotations
+rowmap <- trans_1 %>%  
+  select(transcript_id, BroadImmuneCategory, Preferred_name) %>%
+  distinct(transcript_id, .keep_all = TRUE) %>%
+  mutate(gene_label = coalesce(Preferred_name, transcript_id),
+         gene_label = make.unique(gene_label)) %>%
+  column_to_rownames("transcript_id")
+
+mat <- assay(vsd)[deTransVector, ]
+mat2 <- mat
+rownames(mat2) <- rowmap[rownames(mat2), "gene_label"]
+
+row_anno_df <- data.frame(
+  gene_id = rownames(mat),  # original assembler IDs (before renaming)
+  stringsAsFactors = FALSE,
+  row.names = rownames(mat2)
+)
+
+row_split_vec <- rowmap[rownames(mat), "BroadImmuneCategory", drop = TRUE]
+row_split_vec <- factor(row_split_vec)
+## 2) Scale by row (like pheatmap scale="row")
+mat_z <- t(scale(t(mat2)))
+mat_z[is.na(mat_z)] <- 0
+
+# df2 rownames must match sample names
+# put df2 in matrix column order first
+df2 <- df2[colnames(mat_z), , drop = FALSE]
+
+# Make a 4-level group with desired order
+grp <- interaction(df2$Infection, df2$Treatment, sep = "_", drop = TRUE)
+grp <- factor(grp, levels = c("neg_no", "neg_yes", "pos_no", "pos_yes"))
+
+# Reorder columns so groups are contiguous
+ord <- order(grp)
+mat_z2 <- mat_z[, ord, drop = FALSE]
+grp2   <- grp[ord]
+
+## Heatmap annotation top / block colors
+block_cols <- c(
+  neg_no  = "#99c6cc",
+  neg_yes = "#0d7d87",
+  pos_no  = "#ff5a5e",
+  pos_yes = "#00b0be"
+)
+
+lab_cols <- c("#292929", "#F2F2F2","#F2F2F2", "#F2F2F2")
+ha_blocks <- HeatmapAnnotation(
+  Group = anno_block(
+    gp = gpar(fill = block_cols[levels(grp2)], col = NA),
+    labels = c("Normal", "Bd- Tx", "Bd+ NoTx", "Bd+ Tx"),
+    labels_gp = gpar(col = lab_cols, fontsize = 9.5, fontface = "bold")
+  ),
+  annotation_height = unit(4.5, "mm")
+)
+
+
+# Create a named mapping from old labels -> new labels (with line breaks)
+label_map <- c(
+  "Antimicrobial response" = "Antimicrobial\nresponse",
+  "Cell signaling" = "Cell\nsignaling",
+  "Ligands and receptors" = "Ligands\n and receptors",
+  "Lymphocyte response" = "Lymphocyte\nresponse"
+)
+
+# Apply mapping (unmapped levels stay as-is)
+row_split_pretty <- as.character(row_split_vec)
+row_split_pretty <- ifelse(row_split_pretty %in% names(label_map),
+                           label_map[row_split_pretty],
+                           row_split_pretty)
+
+# Make it a factor so you control order + displayed titles
+row_split_pretty <- factor(row_split_pretty, levels = unique(row_split_pretty))
+
+## Plotting the heatmap
+#tiff(filename = "figures/complexHeatmap_immune.tiff", 
+ #    width = 16, height = 18, res = 300, units = "cm")
+ht <- Heatmap(
+  mat_z2,
+  name = "z",
+  col = colorRamp2(c(-2, 0, 2), c("#2c7bb6", "white", "#d7191c")),
+  top_annotation = ha_blocks,
+  column_split = grp2,
+  cluster_columns = FALSE,
+  cluster_rows = FALSE,
+  row_split = row_split_pretty,
+  row_title_gp = gpar(fontsize = 9.5),
+  row_names_gp = gpar(fontsize = 7.5), 
+  width = unit(12, "cm"),  
+  height = unit(17, "cm"),
+  show_column_names = FALSE,
+  border = TRUE,
+  border_gp = gpar(col = "grey"),
+  column_title = NULL,
+  show_row_dend = FALSE,
+  heatmap_legend_param = list(
+    at = c(-2, 0, 2),
+    title = "",
+    legend_height = unit(3, "cm"))
+)
+
+#draw(ht, heatmap_legend_side = "right", annotation_legend_side = "right")
+
+#dev.off()
+```
+
+```{r Volcano}
+## =============================================================================
+## 2. Volcano
+## =============================================================================
+
+# Cleared Infection vs. Normal
+clearLFC <- as.data.frame(resClearLFC)
+clearLFC$transcript_id <- rownames(clearLFC)
+clearLFC_1 <- left_join(clearLFC, annoGene, by = c("transcript_id" = "gene_id"))
+clearLFC_1 <- clearLFC_1 %>% 
+  mutate(
+    Description = ifelse(is.na(Description) | 
+      Description == "-", "Unknown protein coding", Description),
+    COG_category = ifelse(is.na(COG_category) |
+      COG_category == "-", "U", COG_category),
+    Preferred_name = ifelse(is.na(Preferred_name) |
+      Preferred_name == "-", "Uncharacterized", Preferred_name)
+  ) %>% 
+  filter(!is.na(padj))
+
+(volClear <- EnhancedVolcano::EnhancedVolcano(clearLFC_1,
+                lab = clearLFC_1$Preferred_name,
+                x = "log2FoldChange",
+                y = "padj",
+                #xlim = c(-3, 3),
+                #ylim = c(0, 2.5),
+                pCutoff = 0.01,
+                FCcutoff = 1,
+                pointSize = 2.0,
+                labSize = 4.0,
+                title = "A",
+                #col = c("grey", "#87CEFA", "#FFC1C1", "#CD3333"),
+                #colAlpha = 0.8,
+                legendPosition = "bottom",
+                subtitle = "")
+)
+#ggsave("figures/volcanoClear.png", plot = volClear, bg = "white",
+ #      width = 7, height = 7, units = "in", dpi = 300)
+
+# Moribund vs. Normal
+bdLFC <- as.data.frame(resBdLFC)
+bdLFC$transcript_id <- rownames(bdLFC)
+bdLFC_1 <- left_join(bdLFC, annoGene, by = c("transcript_id" = "gene_id"))
+bdLFC_1 <- bdLFC_1 %>% 
+  mutate(
+    Description = ifelse(is.na(Description) | 
+      Description == "-", "Unknown protein coding", Description),
+    COG_category = ifelse(is.na(COG_category) |
+      COG_category == "-", "U", COG_category),
+    Preferred_name = ifelse(is.na(Preferred_name) |
+      Preferred_name == "-", "Uncharacterized", Preferred_name)
+  ) %>% 
+  filter(!is.na(padj))
+
+(volMoribund <- EnhancedVolcano::EnhancedVolcano(bdLFC_1,
+                lab = bdLFC_1$Preferred_name,
+                x = "log2FoldChange",
+                y = "padj",
+                #xlim = c(-3, 3),
+                #ylim = c(0, 2.5),
+                pCutoff = 0.01,
+                FCcutoff = 1,
+                pointSize = 2.0,
+                labSize = 4.0,
+                title = "B",
+                #col = c("grey", "#87CEFA", "#FFC1C1", "#CD3333"),
+                #colAlpha = 0.8,
+                legendPosition = "bottom",
+                subtitle = "")
+)
+#ggsave("figures/volcanoMoribund.png", plot = volMoribund, bg = "white",
+ #      width = 7, height = 7, units = "in", dpi = 300)
+
+# Moribund vs Cleared
+bdTxLFC <- as.data.frame(resBdTxLFC)
+bdTxLFC$transcript_id <- rownames(bdTxLFC)
+bdTxLFC_1 <- left_join(bdTxLFC, annoGene, by = c("transcript_id" = "gene_id"))
+bdTxLFC_1 <- bdTxLFC_1 %>% 
+  mutate(
+    Description = ifelse(is.na(Description) | 
+      Description == "-", "Unknown", Description),
+    COG_category = ifelse(is.na(COG_category) |
+      COG_category == "-", "U", COG_category),
+    Preferred_name = ifelse(is.na(Preferred_name) |
+      Preferred_name == "-", "Uncharacterized", Preferred_name)
+  ) %>% 
+  filter(!is.na(padj))
+
+(volMorvsClear <- EnhancedVolcano::EnhancedVolcano(bdTxLFC_1,
+                lab = bdTxLFC_1$Preferred_name,
+                x = "log2FoldChange",
+                y = "padj",
+                #xlim = c(-3, 3),
+                #ylim = c(0, 2.5),
+                pCutoff = 0.01,
+                FCcutoff = 1,
+                pointSize = 2.0,
+                labSize = 4.0,
+                title = "C",
+                #col = c("grey", "#87CEFA", "#FFC1C1", "#CD3333"),
+                #colAlpha = 0.8,
+                legendPosition = "bottom",
+                subtitle = "")
+)
+#ggsave("figures/volcanoMorvsClear.png", plot = volMorvsClear, bg = "white",
+ #      width = 7, height = 7, units = "in", dpi = 300)
+
+# Treated Normal vs Normal
+TxLFC <- as.data.frame(resTxLFC)
+TxLFC$transcript_id <- rownames(TxLFC)
+TxLFC_1 <- left_join(TxLFC, annoGene, by = c("transcript_id" = "gene_id"))
+TxLFC_1 <- TxLFC_1 %>% 
+  mutate(
+    Description = ifelse(is.na(Description) | 
+      Description == "-", "Unknown protein coding", Description),
+    COG_category = ifelse(is.na(COG_category) |
+      COG_category == "-", "U", COG_category),
+    Preferred_name = ifelse(is.na(Preferred_name) |
+      Preferred_name == "-", "Uncharacterized", Preferred_name)
+  ) %>% 
+  filter(!is.na(padj))
+
+(volTx <- EnhancedVolcano::EnhancedVolcano(TxLFC_1,
+                lab = TxLFC_1$Preferred_name,
+                x = "log2FoldChange",
+                y = "padj",
+                #xlim = c(-3, 3),
+                ylim = c(0, 18),
+                pCutoff = 0.01,
+                FCcutoff = 1,
+                pointSize = 2.0,
+                labSize = 4.0,
+                title = "D",
+                #col = c("grey", "#87CEFA", "#FFC1C1", "#CD3333"),
+                #colAlpha = 0.8,
+                legendPosition = "bottom",
+                subtitle = "")
+)
+#ggsave("figures/volcanoTx.png", plot = volTx, bg = "white",
+ #      width = 7, height = 7, units = "in", dpi = 300)
+```
+
+```{r DE extract terms}
+#1. Cleared vs. Normal
+degsCLEAR <- clearLFC_1 %>% filter(log2FoldChange > 1 & padj < 0.01 |
+                               log2FoldChange < -1 & padj < 0.01)
+degsCLEAR_unchar <- degsCLEAR %>% filter(Preferred_name %in% c("Uncharacterized") |
+                                         Description %in% c("Unknown protein coding"))
+#write.csv(degsCLEAR, "DEGs/degsClearvsNorm.csv")
+#write.csv(degsCLEAR_unchar, "DEGs/degsClearvsNorm_unchar.csv")
+
+#2. Moribund vs. Normal 
+degsBd <- bdLFC_1 %>% filter(log2FoldChange > 1 & padj < 0.01 |
+                               log2FoldChange < -1 & padj < 0.01)
+degsBd_unchar <- degsBd %>% filter(Preferred_name %in% c("Uncharacterized") |
+                                         Description %in% c("Unknown protein coding"))
+#write.csv(degsBd, "DEGs/degsBdvsNorm.csv")
+#write.csv(degsBd_unchar, "DEGs/degsBdvsNorm_unchar.csv")
+
+#3. Cleared vs. Moribund 
+degsBdTx <- bdTxLFC_1 %>% filter(log2FoldChange > 1 & padj < 0.01 |
+                               log2FoldChange < -1 & padj < 0.01)
+degsBdTx_unchar <- degsBdTx %>% filter(Preferred_name %in% c("Uncharacterized") |
+                                         Description %in% c("Unknown protein coding"))
+#write.csv(degsBdTx, "DEGs/degsClearvsMori.csv")
+#write.csv(degsBdTx_unchar, "DEGs/degsClearvsMori_unchar.csv")
+```
+
+```{r Reversal}
+# Use shrunken LFCs 
+inf <- as.data.frame(resBdLFC) %>% 
+  rownames_to_column("gene") %>% 
+  select(gene, inf_lfc = log2FoldChange, inf_padj = padj)
+
+tx  <- as.data.frame(resBdTxLFC) %>%
+  rownames_to_column("gene") %>% 
+  select(gene, tx_lfc  = log2FoldChange, tx_padj  = padj)
+
+df2 <- inner_join(inf, tx, by="gene") %>%
+  filter(!is.na(inf_padj), !is.na(tx_padj))
+
+# Classify genes: reversed vs persistent vs same-direction
+padj_cut <- 0.05
+lfc_cut  <- 0.5   # use 0.5 for stability; tighten to 1 if you want
+
+df2 <- df2 %>%
+  mutate(
+    inf_sig = inf_padj < padj_cut & abs(inf_lfc) > lfc_cut,
+    tx_sig  = tx_padj  < padj_cut & abs(tx_lfc)  > lfc_cut,
+    group = case_when(
+      inf_sig & tx_sig & sign(inf_lfc) == -sign(tx_lfc) ~ "Reversed",
+      inf_sig & !tx_sig                                 ~ "Moribund only",
+      !inf_sig & tx_sig                                 ~ "Cleared only",
+      TRUE                                              ~ "Neither"
+    )
+  )
+
+top_to_label <- df2 %>%
+  filter(group == "Reversed" | 
+           gene %in% trans_1$transcript_id & group == "Reversed") %>%
+  mutate(score = abs(inf_lfc) + abs(tx_lfc)) %>%
+  slice_max(score, n = 12)
+
+# Plot infection vs treatment LFC with reversal line
+cols <- c(
+  "Reversed"      = "#1b9e77",  # green
+  "Moribund only" = "#e41a1c",  # blue
+  "Cleared only"  = "#377eb8",  # red
+  "Neither"       = "grey"   # light blue (change if desired)
+)
+shapes <- c(15, 16, 17, 9)
+
+p_recovery <- ggplot(df2, aes(inf_lfc, tx_lfc, color = group, shape = group)) +
+  geom_point(alpha = 0.5, size = 1.5) +
+  geom_hline(yintercept = 0, linewidth = 0.2) +
+  geom_vline(xintercept = 0, linewidth = 0.2) +
+  scale_color_manual(values = cols, breaks = names(cols)) +
+  scale_shape_manual(values = shapes, breaks = names(cols), name = NULL) + 
+  labs(x = "  Moribund vs. Normal LFC (Bd+NoTx.vs.Bd-NoTx)",
+       y = "  Cleared vs Moribund LFC (Bd+Tx.vs.Bd+NoTx)",
+       color = NULL) +
+  theme_classic(base_size = 10)
+
+# join preferred names if available
+labels <- top_to_label %>%
+  left_join(
+    annoGene %>%
+      ungroup() %>% 
+      select(gene_id, Preferred_name),
+    by = c("gene" = "gene_id")
+  ) %>%
+  mutate(
+    label = dplyr::coalesce(
+      dplyr::na_if(Preferred_name, "-"),
+      gene
+    )
+  )
+
+# final figure
+p_Final <- p_recovery +
+  ggrepel::geom_text_repel(
+    data = labels,
+    aes(label = label, color = group, size = 2),
+    size = 2,
+    max.overlaps = 10,
+    show.legend = FALSE
+  ) +
+  geom_hline(yintercept = c(-lfc_cut, lfc_cut),
+             linewidth = 0.2, linetype = "longdash") +
+  geom_vline(xintercept = c(-lfc_cut, lfc_cut), 
+             linewidth = 0.2, linetype = "longdash") +
+  scale_y_continuous(limits = c(-3, 3)) +
+  scale_x_continuous(limits = c(-4, 4)) +
+  theme(text = element_text(size = 9))
+
+ggsave("figures/reversal.tiff", plot = p_Final, bg = "white",
+       width = 4.5, height = 4, units = "in", dpi = 300)
+
+# What are those genes in the reversal group?
+reversal <- df2 %>% 
+  left_join(annoGene, by = c("gene" = "gene_id")) %>% 
+  filter(group %in% "Reversed") %>% 
+  left_join(lncAnno, by = c("gene" = "gene_id")) %>% 
+  select(1:9, Description, Preferred_name, GOs, class_code) %>% 
+  distinct(gene, .keep_all = TRUE)
+
+#write.csv(reversal, "cleared_frogs_reversal.csv", row.names = F)
+
+# which of these genes are in the immport immune gene list?
+immuneGenesAll <- read.csv("immuneGenes/allImmuneGenes.csv")
+intersect(reversal$Preferred_name, immuneGenesAll$Symbol)
+  
+```
+
+```{r Heatmap lncRNA}
+## I just want to look at intergenic and antisense lncRNA (U and X)
+lncUX <- lncAnno %>% 
+  filter(class_code %in% c("u", "x")) %>% 
+  left_join(as.data.frame(bdLFC), by = c("gene_id" = "transcript_id")) %>% 
+  filter(log2FoldChange >= 1 | log2FoldChange <= -1) %>% 
+  filter(padj < 0.05) %>% 
+  distinct(gene_id, .keep_all = TRUE)
+#write.csv(lncUX, "lncUX-Bd_assoc.csv", row.names = F)
+
+## Heatmap data prep (going to keep a lot the same)
+df2 <- as.data.frame(colData(dds)[,c("bd","itra")])
+colnames(df2) <- c("Infection", "Treatment")
+deLncVector <- lncUX$gene_id
+
+
+# row split annotions
+rowmaplncUX <- lncUX %>%  
+  select(gene_id, class_code, cmp_ref_gene) %>%
+  distinct(gene_id, .keep_all = TRUE) %>%
+  column_to_rownames("gene_id")
+
+matlnc <- assay(vsd)[deLncVector, ]
+mat2lnc <- matlnc
+
+rowAnno_lnc <- data.frame(
+  gene_id = rownames(matlnc),  # original assembler IDs (before renaming)
+  stringsAsFactors = FALSE,
+  row.names = rownames(mat2lnc)
+)
+
+row_split_veclnc <- rowmaplncUX[rownames(matlnc), "class_code", drop = TRUE]
+row_split_veclnc <- factor(row_split_veclnc)
+
+## 2) Scale by row (like pheatmap scale="row")
+mat_zlnc <- t(scale(t(mat2lnc)))
+mat_zlnc[is.na(mat_zlnc)] <- 0
+
+# df2 rownames must match sample names
+# put df2 in matrix column order first
+df2 <- df2[colnames(mat_zlnc), , drop = FALSE]
+
+# Make a 4-level group with desired order
+grp <- interaction(df2$Infection, df2$Treatment, sep = "_", drop = TRUE)
+grp <- factor(grp, levels = c("neg_no", "neg_yes", "pos_no", "pos_yes"))
+
+# Reorder columns so groups are contiguous
+ord <- order(grp)
+mat_z2 <- mat_zlnc[, ord, drop = FALSE]
+grp2   <- grp[ord]
+
+## Heatmap annotation top / block colors
+block_cols <- c(
+  neg_no  = "#99c6cc",
+  neg_yes = "#0d7d87",
+  pos_no  = "#ff5a5e",
+  pos_yes = "#00b0be"
+)
+
+lab_cols <- c("#292929", "#F2F2F2","#F2F2F2", "#F2F2F2")
+ha_blocks <- HeatmapAnnotation(
+  Group = anno_block(
+    gp = gpar(fill = block_cols[levels(grp2)], col = NA),
+    labels = c("Normal", "Bd- Tx", "Bd+ NoTx", "Bd+ Tx"),
+    labels_gp = gpar(col = lab_cols, fontsize = 9.5, fontface = "bold")
+  ),
+  annotation_height = unit(4, "mm")
+)
+
+
+# Create a named mapping from old labels -> new labels (with line breaks)
+label_map <- c(
+  "u" = "Intergenic",
+  "x" = "Antisense"
+)
+
+# Apply mapping (unmapped levels stay as-is)
+row_split_pretty <- as.character(row_split_veclnc)
+row_split_pretty <- ifelse(row_split_pretty %in% names(label_map),
+                           label_map[row_split_pretty],
+                           row_split_pretty)
+
+# Make it a factor so you control order + displayed titles
+row_split_pretty <- factor(row_split_pretty, levels = unique(row_split_pretty))
+
+## Plotting the heatmap
+#tiff(filename = "figures/complexHeatmap_lncUX.tiff", 
+ #    width = 17, height = 20, res = 300, units = "cm")
+htLnc <- Heatmap(
+  mat_z2,
+  name = "z",
+  col = colorRamp2(c(-2, 0, 2), c("#2c7bb6", "white", "#d7191c")),
+  top_annotation = ha_blocks,
+  column_split = grp2,
+  cluster_columns = FALSE,
+  cluster_rows = FALSE,
+  row_split = row_split_pretty,
+  row_title_gp = gpar(fontsize = 9.5),
+  row_title_rot = 0,
+  row_names_gp = gpar(fontsize = 6.5), 
+  width = unit(11, "cm"),  
+  height = unit(19, "cm"),
+  show_column_names = FALSE,
+  border = TRUE,
+  border_gp = gpar(col = "grey"),
+  column_title = NULL,
+  show_row_dend = FALSE,
+  heatmap_legend_param = list(
+    at = c(-2, 0, 2),
+    title = "",
+    legend_height = unit(3, "cm"))
+)
+
+#draw(htLnc, heatmap_legend_side = "right", annotation_legend_side = "right")
+
+#dev.off()
+```
+
+```{r GO enrichment}
+## Lets look at enriched GO terms in Clear.vs.Normal and Clear.vs.Moribund
+geneUniverse <- annoGene$gene_id
+geneID2GO <- annoGene %>%
+  filter(!is.na(GOs), GOs != "-") %>%
+  dplyr::select(gene_id, GOs) %>%
+  mutate(GOs = strsplit(GOs, ",")) %>%
+  deframe()
+
+### CLEAR VS NORMAL=============================================================
+### ============================================================================
+resClearDF <- as.data.frame(resClearLFC) %>% 
+  tibble::rownames_to_column(var = "gene_id") %>% 
+  left_join(annoGene, by = "gene_id")
+
+## UPREGULATED =================================================================
+
+upDEGs <- resClearDF %>% 
+  filter(log2FoldChange > 1 & padj < 0.05) %>%
+  pull(gene_id)
+geneListUP <- factor(as.integer(geneUniverse %in% upDEGs))
+names(geneListUP) <- geneUniverse
+
+GOdataUP <- new(
+  "topGOdata",
+  ontology = "BP",
+  allGenes = geneListUP,
+  geneSelectionFun = function(x) x == 1,
+  annot = annFUN.gene2GO,
+  gene2GO = geneID2GO,
+  nodeSize = 10
+)
+
+resultFisherUP <- runTest(GOdataUP, algorithm = "elim", statistic = "fisher")
+
+GOresultsUP <- GenTable(
+  GOdataUP,
+  Fisher = resultFisherUP,
+  orderBy = "Fisher",
+  topNodes = 20
+)
+
+#write.csv(GOresultsUP, "GOdata/UP-Clear.vs.Norm.csv", row.names = F)
+
+GOplotUP <- GOresultsUP %>%
+  mutate(
+    Fisher = as.numeric(Fisher),
+    negLogP = -log10(Fisher),
+    FoldEnrichment = Significant / Expected
+  ) %>%
+  arrange(Fisher) %>%
+  filter(Significant >= 3)
+
+## DOWNREGULATED ===============================================================
+downDEGs <- resClearDF %>% 
+  filter(log2FoldChange < -1 & padj < 0.05) %>%
+  pull(gene_id)
+geneListDown <- factor(as.integer(geneUniverse %in% downDEGs))
+names(geneListDown) <- geneUniverse
+
+GOdataDown <- new(
+  "topGOdata",
+  ontology = "BP",
+  allGenes = geneListDown,
+  geneSelectionFun = function(x) x == 1,
+  annot = annFUN.gene2GO,
+  gene2GO = geneID2GO,
+  nodeSize = 10
+)
+
+resultFisherDown <- runTest(GOdataDown, algorithm = "elim", statistic = "fisher")
+GOresultsDown <- GenTable(
+  GOdataDown,
+  Fisher = resultFisherDown,
+  orderBy = "Fisher",
+  topNodes = 20
+)
+#write.csv(GOresultsDown, "GOdata/Down-Clear.vs.Norm.csv", row.names = F)
+
+GOplotDown <- GOresultsDown %>%
+  mutate(
+    Fisher = as.numeric(Fisher),
+    negLogP = -log10(Fisher),
+    FoldEnrichment = Significant / Expected
+  ) %>%
+  arrange(Fisher) %>%
+  filter(Significant >= 3)
+
+# bubble plot
+bubbleGODown <- ggplot(GOplotDown,
+       aes(x = FoldEnrichment, y = reorder(Term, FoldEnrichment),
+           size = Significant,
+           color = negLogP)) +
+  geom_point(alpha = 1) +
+  scale_color_gradient(low = "skyblue", high = "red") +
+  labs(x = "Fold enrichment", y = NULL, tag = "B",
+    color = expression(-log[10](p)), size = "DEGs") +
+  theme_classic(base_size = 12)
+
+#ggsave("figures/Down-Clear.vs.Norm.tiff", plot = bubbleGODown,
+ #      bg = "white", width = 6, height = 4, units = "in", dpi = 300)
+
+
+### CLEAR VS Moribund===========================================================
+### ============================================================================
+resMoriDF <- as.data.frame(resBdTxLFC) %>% 
+  tibble::rownames_to_column(var = "gene_id") %>% 
+  left_join(annoGene, by = "gene_id")
+
+## UPREGULATED =================================================================
+
+upDEGs <- resMoriDF %>% 
+  filter(log2FoldChange > 1 & padj < 0.05) %>%
+  pull(gene_id)
+geneListUP <- factor(as.integer(geneUniverse %in% upDEGs))
+names(geneListUP) <- geneUniverse
+
+GOdataUP <- new(
+  "topGOdata",
+  ontology = "BP",
+  allGenes = geneListUP,
+  geneSelectionFun = function(x) x == 1,
+  annot = annFUN.gene2GO,
+  gene2GO = geneID2GO,
+  nodeSize = 10
+)
+
+resultFisherUP <- runTest(GOdataUP, algorithm = "elim", statistic = "fisher")
+
+GOresultsUP <- GenTable(
+  GOdataUP,
+  Fisher = resultFisherUP,
+  orderBy = "Fisher",
+  topNodes = 20
+)
+
+#write.csv(GOresultsUP, "GOdata/UP-Clear.vs.Mori.csv", row.names = F)
+
+GOplotUP <- GOresultsUP %>%
+  mutate(
+    Fisher = as.numeric(Fisher),
+    negLogP = -log10(Fisher),
+    FoldEnrichment = Significant / Expected
+  ) %>%
+  arrange(Fisher) %>%
+  filter(Significant >= 3)
+
+# bubble plot
+bubbleGOUP <- ggplot(GOplotUP,
+       aes(x = FoldEnrichment, y = reorder(Term, FoldEnrichment),
+           size = Significant,
+           color = negLogP)) +
+  geom_point(alpha = 1) +
+  scale_color_gradient(low = "skyblue", high = "red") +
+  labs(x = "Fold enrichment", y = NULL, tag = "B",
+    color = expression(-log[10](p)), size = "DEGs") +
+  theme_classic(base_size = 12)
+
+ggsave("figures/UP-Clear.vs.Mori.tiff", plot = bubbleGOUP,
+       bg = "white", width = 6, height = 4, units = "in", dpi = 300)
+
+## DOWNREGULATED ===============================================================
+downDEGs <- resMoriDF %>% 
+  filter(log2FoldChange < -1 & padj < 0.05) %>%
+  pull(gene_id)
+geneListDown <- factor(as.integer(geneUniverse %in% downDEGs))
+names(geneListDown) <- geneUniverse
+
+GOdataDown <- new(
+  "topGOdata",
+  ontology = "BP",
+  allGenes = geneListDown,
+  geneSelectionFun = function(x) x == 1,
+  annot = annFUN.gene2GO,
+  gene2GO = geneID2GO,
+  nodeSize = 10
+)
+
+resultFisherDown <- runTest(GOdataDown, algorithm = "elim", statistic = "fisher")
+GOresultsDown <- GenTable(
+  GOdataDown,
+  Fisher = resultFisherDown,
+  orderBy = "Fisher",
+  topNodes = 20
+)
+write.csv(GOresultsDown, "GOdata/Down-Clear.vs.Mori.csv", row.names = F)
+
+GOplotDown <- GOresultsDown %>%
+  mutate(
+    Fisher = as.numeric(Fisher),
+    negLogP = -log10(Fisher),
+    FoldEnrichment = Significant / Expected
+  ) %>%
+  arrange(Fisher) %>%
+  filter(Significant >= 3)
+
+# bubble plot
+bubbleGODown <- ggplot(GOplotDown,
+       aes(x = FoldEnrichment, y = reorder(Term, FoldEnrichment),
+           size = Significant,
+           color = negLogP)) +
+  geom_point(alpha = 1) +
+  scale_color_gradient(low = "skyblue", high = "red") +
+  labs(x = "Fold enrichment", y = NULL, tag = "B",
+    color = expression(-log[10](p)), size = "DEGs") +
+  theme_classic(base_size = 12)
+
+ggsave("figures/Down-Clear.vs.Mori.tiff", plot = bubbleGODown,
+       bg = "white", width = 6, height = 4, units = "in", dpi = 300)
+
+### Moribund VS Normal==========================================================
+### ============================================================================
+resMoriDF <- as.data.frame(resBdLFC) %>% 
+  tibble::rownames_to_column(var = "gene_id") %>% 
+  left_join(annoGene, by = "gene_id")
+
+## UPREGULATED =================================================================
+
+upDEGs <- resMoriDF %>% 
+  filter(log2FoldChange > 1 & padj < 0.05) %>%
+  pull(gene_id)
+geneListUP <- factor(as.integer(geneUniverse %in% upDEGs))
+names(geneListUP) <- geneUniverse
+
+GOdataUP <- new(
+  "topGOdata",
+  ontology = "BP",
+  allGenes = geneListUP,
+  geneSelectionFun = function(x) x == 1,
+  annot = annFUN.gene2GO,
+  gene2GO = geneID2GO,
+  nodeSize = 10
+)
+
+resultFisherUP <- runTest(GOdataUP, algorithm = "elim", statistic = "fisher")
+
+GOresultsUP <- GenTable(
+  GOdataUP,
+  Fisher = resultFisherUP,
+  orderBy = "Fisher",
+  topNodes = 20
+)
+
+write.csv(GOresultsUP, "GOdata/UP-Mori.vs.Norm.csv", row.names = F)
+
+GOplotUP <- GOresultsUP %>%
+  mutate(
+    Fisher = as.numeric(Fisher),
+    negLogP = -log10(Fisher),
+    FoldEnrichment = Significant / Expected
+  ) %>%
+  arrange(Fisher) %>%
+  filter(Significant >= 3)
+
+# bubble plot
+bubbleGOUP <- ggplot(GOplotUP,
+       aes(x = FoldEnrichment, y = reorder(Term, FoldEnrichment),
+           size = Significant,
+           color = negLogP)) +
+  geom_point(alpha = 1) +
+  scale_color_gradient(low = "skyblue", high = "red") +
+  labs(x = "Fold enrichment", y = NULL, tag = "B",
+    color = expression(-log[10](p)), size = "DEGs") +
+  theme_classic(base_size = 12)
+
+ggsave("figures/UP-Mori.vs.Norm.tiff", plot = bubbleGOUP,
+       bg = "white", width = 6, height = 4, units = "in", dpi = 300)
+
+## DOWNREGULATED ===============================================================
+downDEGs <- resMoriDF %>% 
+  filter(log2FoldChange < -1 & padj < 0.05) %>%
+  pull(gene_id)
+geneListDown <- factor(as.integer(geneUniverse %in% downDEGs))
+names(geneListDown) <- geneUniverse
+
+GOdataDown <- new(
+  "topGOdata",
+  ontology = "BP",
+  allGenes = geneListDown,
+  geneSelectionFun = function(x) x == 1,
+  annot = annFUN.gene2GO,
+  gene2GO = geneID2GO,
+  nodeSize = 10
+)
+
+resultFisherDown <- runTest(GOdataDown, algorithm = "elim", statistic = "fisher")
+GOresultsDown <- GenTable(
+  GOdataDown,
+  Fisher = resultFisherDown,
+  orderBy = "Fisher",
+  topNodes = 20
+)
+write.csv(GOresultsDown, "GOdata/Down-Mori.vs.Norm.csv", row.names = F)
+
+GOplotDown <- GOresultsDown %>%
+  mutate(
+    Fisher = as.numeric(Fisher),
+    negLogP = -log10(Fisher),
+    FoldEnrichment = Significant / Expected
+  ) %>%
+  arrange(Fisher) %>%
+  filter(Significant >= 3)
+
+# bubble plot
+bubbleGODown <- ggplot(GOplotDown,
+       aes(x = FoldEnrichment, y = reorder(Term, FoldEnrichment),
+           size = Significant,
+           color = negLogP)) +
+  geom_point(alpha = 1) +
+  scale_color_gradient(low = "skyblue", high = "red") +
+  labs(x = "Fold enrichment", y = NULL, tag = "B",
+    color = expression(-log[10](p)), size = "DEGs") +
+  theme_classic(base_size = 12)
+
+ggsave("figures/Down-Mori.vs.Norm.tiff", plot = bubbleGODown,
+       bg = "white", width = 6, height = 4, units = "in", dpi = 300)
+```
